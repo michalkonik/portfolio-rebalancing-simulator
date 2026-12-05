@@ -672,7 +672,7 @@ export function simulate(input: SimInput): SimResult {
           strategy,
           bar,
           cost,
-          intelligent ? 0 : input.band,
+          intelligent ? (intelligent.minDrift ?? 0) : input.band,
           intelligent ? 1 : input.fraction,
           intelligent ? false : input.trend.enabled,
           intelligent ? "park_usdt" : input.blockedBuyPolicy,

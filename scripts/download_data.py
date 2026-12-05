@@ -28,7 +28,10 @@ MANIFEST_PATH = os.path.join(DATA_DIR, "manifest.json")
 INTERVAL = "4h"
 INTERVAL_MS = 4 * 60 * 60 * 1000
 BINANCE = "https://api.binance.com"
+BYBIT = "https://api.bybit.com"
 UA = "portfolio-rebalancing-simulator/1.0 (research; public market data)"
+# Coins without a Binance USDT spot market that are fetched from Bybit public spot klines.
+BYBIT_FALLBACK_BASES = {"GRASS": {"name": "Grass", "coingecko_id": "grass", "pair": "GRASSUSDT"}}
 
 # Coins from the owner's draft cycle plan. Included whenever Binance has a
 # USDT spot market, even if they sit outside the top 150 by market cap.
@@ -206,6 +209,36 @@ def read_existing(path: str) -> tuple[list[list[str]], int]:
     return dedup, last
 
 
+def download_bybit_klines(pair: str, start_ms: int, end_ms: int) -> list[list[str]]:
+    rows: dict[int, list[str]] = {}
+    cursor_end = end_ms
+    while cursor_end >= start_ms:
+        url = (
+            f"{BYBIT}/v5/market/kline?category=spot&symbol={pair}&interval=240"
+            f"&end={cursor_end}&limit=1000"
+        )
+        data = get_json(url)
+        lst = ((data or {}).get("result") or {}).get("list") if isinstance(data, dict) else []
+        if not lst:
+            break
+        min_t = None
+        for item in lst:
+            t = int(item[0])
+            if t < start_ms or t > end_ms:
+                continue
+            rows[t] = [str(t), item[1], item[2], item[3], item[4], item[5]]
+            if min_t is None or t < min_t:
+                min_t = t
+        if min_t is None or len(lst) < 2:
+            break
+        next_end = min_t - INTERVAL_MS
+        if next_end >= cursor_end:
+            break
+        cursor_end = next_end
+        time.sleep(0.08)
+    return [rows[k] for k in sorted(rows)]
+
+
 def download_klines(pair: str, start_ms: int, end_ms: int) -> list[list[str]]:
     rows: list[list[str]] = []
     cursor = start_ms
@@ -301,10 +334,28 @@ def select_universe(markets: list[dict], pairs: dict[str, dict], limit: int) -> 
         chosen.append(_coin_row(base, pairs, by_symbol[base]))
         seen.add(base)
     for base in sorted(FORCE_BASES):
-        if base in seen or base not in pairs:
+        if base in seen:
             continue
-        chosen.append(_coin_row(base, pairs, by_symbol.get(base)))
-        seen.add(base)
+        if base in pairs:
+            chosen.append(_coin_row(base, pairs, by_symbol.get(base)))
+            seen.add(base)
+        elif base in BYBIT_FALLBACK_BASES:
+            fb = BYBIT_FALLBACK_BASES[base]
+            meta = by_symbol.get(base)
+            chosen.append(
+                {
+                    "symbol": base,
+                    "pair": fb["pair"],
+                    "name": (meta or {}).get("name") or fb["name"],
+                    "coingecko_id": (meta or {}).get("id") or fb["coingecko_id"],
+                    "market_cap_rank": None if meta is None else meta.get("market_cap_rank"),
+                    "market_cap": None if meta is None else meta.get("market_cap"),
+                    "forced": True,
+                    "exchange": "bybit",
+                    "history_note": "Bybit spot 4h (no Binance USDT spot market)",
+                }
+            )
+            seen.add(base)
     return chosen
 
 
@@ -326,11 +377,12 @@ def fetch_one(coin: dict, start_ms: int, end_ms: int, update: bool) -> dict:
         existing, last = read_existing(path) if update or os.path.exists(path) else ([], 0)
         fresh: list[list[str]] = []
         first = int(existing[0][0]) if existing else 0
+        fetch_fn = download_bybit_klines if coin.get("exchange") == "bybit" else download_klines
         if first and first > start_ms + INTERVAL_MS:
-            fresh.extend(download_klines(coin["pair"], start_ms, first - 1))
+            fresh.extend(fetch_fn(coin["pair"], start_ms, first - 1))
         fetch_from = start_ms if last <= 0 else last + INTERVAL_MS
         if last <= 0 or last < end_ms - 2 * INTERVAL_MS:
-            fresh.extend(download_klines(coin["pair"], fetch_from, end_ms))
+            fresh.extend(fetch_fn(coin["pair"], fetch_from, end_ms))
         rows = merge_rows(existing, fresh) if existing else fresh
         # Drop the still-forming last candle if it is the current open bar.
         if rows and int(rows[-1][0]) + INTERVAL_MS > now_ms():

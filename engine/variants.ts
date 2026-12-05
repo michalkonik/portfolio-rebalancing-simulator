@@ -31,6 +31,31 @@ const cash: IntelligentSpec = {
   totalMaDays: 50,
 };
 
+const spikeHarvest: IntelligentSpec = {
+  ...pair,
+  trendDays: 60,
+  regime: "spike-harvest",
+  reversionStrength: 2.0,
+  volDays: 60,
+  volPower: 1.0,
+  floorWeight: 0.15,
+  minDrift: 0.02,
+};
+
+const cycleHarvest: IntelligentSpec = {
+  ...pair,
+  trendDays: 60,
+  regime: "cycle-harvest",
+  riskOff: "cash",
+  btcMaDays: 200,
+  totalMaDays: 50,
+  reversionStrength: 2.0,
+  volDays: 60,
+  volPower: 1.0,
+  floorWeight: 0,
+  minDrift: 0.02,
+};
+
 /** Scored rules a user can still pick. The first in each book is the one the past test favored, not a hidden default. */
 export const VARIANTS: AlgoVariant[] = [
   {
@@ -114,12 +139,30 @@ export const VARIANTS: AlgoVariant[] = [
     spec: { ...pair, regime: "btc-stay", regimeDays: 300 },
   },
   {
+    id: "alts-cycle-harvest",
+    book: "alts",
+    label: "Cycle-aware spike harvester (bear shield)",
+    rule: "Every 14 days, for altcoins only. While bitcoin is above its 200-day average and total market cap is above its 50-day average, the book stays 100% invested and harvests non-parallel spikes: coins extended above their 60-day average are trimmed into lagging peers, scaled by inverse 60-day volatility (skipping trades under a 2% drift band). Drops the dominance filter that sat out bitcoin-led bull legs. When bitcoin or total cap breaks below its average, the book shifts into USDT cash (keeping any coin floor you set).",
+    results: "On 30 diverse 3-altcoin books across four long stretches (2022 bear, 2023–25 bull, 2024–26 mixed, and 2021–26 5-year cycle; 120 4h runs): beat both holding and a plain rebalance on 76.7% (vs 75.0% for the older cash-dominance rule), beat hold on 78.3%, captured 53% more of the 2023–25 bull cycle (0.72× hold vs 0.47×), kept full 2022 bear protection (6.24× hold), and raised the 5-year median dollar gap vs hold from +$9,032 to +$11,281. Setting Bitcoin average to 0 uses Total Cap 50d alone for faster bear-to-bull re-entry.",
+    when: "Best measured rule for full-cycle altcoin books when you want both non-parallel spike harvesting in uptrends and USDT protection in confirmed bear markets. Unlike the older dominance rule, it stays invested during bitcoin-led bull rallies.",
+    spec: cycleHarvest,
+  },
+  {
+    id: "alts-spike-harvest",
+    book: "alts",
+    label: "Spike harvester + risk parity (always invested)",
+    rule: "Every 14 days, for altcoins only, with zero USDT cash exits. Measures each coin's log-extension above its 60-day average relative to the basket and tilts away from spiked coins into lagging peers, weighted inversely by 60-day volatility. Each coin keeps at least a 15% floor, and moves smaller than a 2% drift band are skipped to save fees.",
+    results: "On 30 diverse 3-altcoin books across four long stretches (120 4h runs): the only intelligent altcoin rule that beat buy-and-hold across the full 2023–25 bull cycle (1.06× median vs 0.84× for momentum-stay and 0.47× for cash-dominance), and finished 1.10× hold over the 5-year cycle. On 5,405 general altcoin windows (2022–26) it beat both hold and plain rebalance on 51.3% (vs 26.9% for momentum-stay). On TAO/PENDLE + NEAR over 2024–26 (2.6 years) it turned $3,008 hold into $6,555 (2.18× hold, +47% vs plain rebalance).",
+    when: "Best rule for a bull uptrend or cycle-bottom accumulation when you want to stay 100% in your coins and compound non-parallel spikes without risking premature exits to USDT. Does not shield against a multi-year bear market.",
+    spec: spikeHarvest,
+  },
+  {
     id: "alts-cash",
     book: "alts",
-    label: "Cash when a filter fails",
+    label: "Cash when a filter fails (legacy dominance gate)",
     rule: "Every 14 days, for altcoins only. The 80% leader weight is used only while bitcoin is above its 200-day average, dominance is below its 50-day average, and the stored total is above its 50-day average. Otherwise the book is sold into USDT. Dominance and total are the stored basket, not a live feed. The day counts below are editable. The measured results use 200, 50, and 50.",
     results: "On the four long stretches, 550 books gave 2,080 runs, 120 skipped: beat both benchmarks on 70.2%. Bull stretches 52.3%. The 2022 bear 84.4%. Median gap versus holding on November 2021 through 20 November 2026 was +$8,245. The separate full test, 5,000 windows of 90 to 540 days from March 2022 through 20 November 2026, was 2,623,234 runs: beat both on 62.9%, 40.1% when bitcoin rose over the window, 85.7% when it fell.",
-    when: "Best measured rule for this book. Use this in a bear. That is where it earned its place. In an uptrend it often sits in cash while the alts rise, which is why the bitcoin-up rate stays near 40% on the large test. A euphoria rally, alts rising while dominance also rises, is exactly the case it steps out of. No tested alternative kept the bear result and caught that rally.",
+    when: "Legacy defensive bear rule. Strong in a bear, but in an uptrend its dominance filter often sits in cash while alts rise (only 0.47× hold on 2023–25 bull). A euphoria rally, alts rising while dominance also rises, is where it lags. Prefer Cycle-aware spike harvester for full cycles or Spike harvester for pure bull uptrends.",
     spec: cash,
   },
   {
@@ -150,7 +193,7 @@ const DEFAULTS: Record<BookKind, string> = {
   "btc-eth": "btc-eth-stay300-floor10",
   "btc-alts": "btc-alts-stay200",
   "alts-stable": "alts-stable-stay200",
-  alts: "alts-cash",
+  alts: "alts-cycle-harvest",
 };
 
 export function variantById(id: string): AlgoVariant | null {
@@ -195,6 +238,51 @@ export function tunableFields(spec: IntelligentSpec): Tunable[] {
     days(fields, "dominanceMaDays", "Dominance average, days", "Tilt only while dominance is below this average. 0 turns it off.", spec.dominanceMaDays, 50);
     days(fields, "totalMaDays", "Total market cap average, days", "Tilt only while the stored total is above this average. 0 turns it off.", spec.totalMaDays, 50);
   }
+  if (spec.regime === "spike-harvest" || spec.regime === "cycle-harvest") {
+    if (spec.regime === "cycle-harvest") {
+      days(fields, "btcMaDays", "Bitcoin average, days", "Stay invested only while bitcoin is above this average. 0 turns it off (Total Cap only).", spec.btcMaDays, 200);
+      days(fields, "totalMaDays", "Total market cap average, days", "Stay invested only while stored total market cap is above this average. 0 turns it off.", spec.totalMaDays, 50);
+    }
+    days(fields, "trendDays", "Extension average, days", "Coins stretched above this trailing average are trimmed into lagging peers.", spec.trendDays, 60);
+    fields.push({
+      key: "reversionStrength",
+      label: "Spike trim strength",
+      hint: "How aggressively to underweight overextended coins vs lagging peers. 0 disables mean-reversion tilt.",
+      value: spec.reversionStrength ?? 2,
+      min: 0,
+      max: 6,
+      step: 0.25,
+    });
+    days(fields, "volDays", "Volatility window, days", "Trailing daily volatility window for inverse-volatility risk parity. 0 turns it off.", spec.volDays, 60);
+    fields.push({
+      key: "volPower",
+      label: "Inverse-vol power",
+      hint: "1 = full inverse-volatility weighting, 0.5 = square-root risk parity, 0 = equal base weights.",
+      value: spec.volPower ?? 1,
+      min: 0,
+      max: 2,
+      step: 0.25,
+    });
+    fields.push({
+      key: "minDriftPercent",
+      label: "Min drift band, percent",
+      hint: "Skip a rebalance when every coin is within this many percentage points of its target weight.",
+      value: Math.round((spec.minDrift ?? 0) * 100),
+      min: 0,
+      max: 20,
+      step: 1,
+    });
+    fields.push({
+      key: "floorPercent",
+      label: "Coin floor, percent",
+      hint: "Minimum share for each selected coin. For bear shield, 0 allows 100% USDT cash.",
+      value: Math.round((spec.floorWeight ?? 0) * 100),
+      min: 0,
+      max: 40,
+      step: 1,
+    });
+    return fields;
+  }
   days(fields, "momentumDays", "Momentum, days", "How far back the leader's return is measured.", spec.momentumDays, 30);
   days(fields, "trendDays", "Coin average, days", "A coin can lead only while its price is above this average.", spec.trendDays, 50);
   fields.push({
@@ -226,6 +314,7 @@ export function applyTunables(spec: IntelligentSpec, values: Record<string, numb
     if (raw == null || !Number.isFinite(raw)) continue;
     if (field.key === "leaderPercent") next.leaderWeight = Math.min(1, Math.max(0.05, raw / 100));
     else if (field.key === "floorPercent") next.floorWeight = Math.max(0, raw / 100);
+    else if (field.key === "minDriftPercent") next.minDrift = Math.min(0.5, Math.max(0, raw / 100));
     else bag[field.key] = Math.max(0, raw);
   }
   return next;

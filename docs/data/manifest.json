@@ -11,7 +11,7 @@
     "A coin's history starts when its Binance USDT market starts, which can be after the requested start.",
     "GRAM history before the Binance rename is TONUSDT, joined because the rename did not change balances."
   ],
-  "count": 150,
+  "count": 151,
   "coins": [
     {
       "symbol": "BTC",
@@ -1813,6 +1813,19 @@
       "start": "2019-08-01T08:00:00Z",
       "end": "2026-11-22T16:00:00Z",
       "path": "data/candles/WIN.csv.gz"
+    },
+    {
+      "symbol": "GRASS",
+      "name": "Grass",
+      "pair": "GRASSUSDT",
+      "coingecko_id": "grass",
+      "market_cap_rank": 210,
+      "market_cap": null,
+      "candles": 4532,
+      "start": "2024-10-28T12:00:00Z",
+      "end": "2026-11-22T16:00:00Z",
+      "path": "data/candles/GRASS.csv.gz",
+      "history_note": "Bybit spot 4h (no Binance USDT spot market)"
     }
   ]
 }

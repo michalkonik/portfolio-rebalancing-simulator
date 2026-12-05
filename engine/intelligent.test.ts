@@ -389,3 +389,125 @@ test("Cowen gate tilts only while bitcoin is strong, dominance is below its aver
   const off = intelligentTargets(assets, { ...map, BTCD: risingDominance }, btc, day(n - 1), [50 + (n - 1) * 2, 40], spec);
   assert.equal(off, "stay");
 });
+
+test("spike-harvest trims an extended spiker, downweights higher volatility, respects floor, and is causal", () => {
+  const start = Date.UTC(2024, 0, 1);
+  const n = 90;
+  // Coin A: calm and flat around 100, then spikes to 180 on day 70
+  const aPast = Array.from({ length: 70 }, (_, i) => 100 + (i % 2 === 0 ? 1 : -1));
+  const aCloses = [...aPast, 180, ...Array.from({ length: n - 71 }, () => 500)];
+  // Coin B: calm and flat around 100
+  const bCloses = Array.from({ length: n }, (_, i) => 100 + (i % 2 === 0 ? 1 : -1));
+  // Coin C: flat mean 100 but much higher volatility (+/- 15%)
+  const cCloses = Array.from({ length: n }, (_, i) => 100 * (i % 2 === 0 ? 1.15 : 0.85));
+  const decision = start + 70 * DAY;
+  const spec: IntelligentSpec = {
+    ...DEFAULTS,
+    regime: "spike-harvest",
+    trendDays: 60,
+    reversionStrength: 2.0,
+    volDays: 60,
+    volPower: 1.0,
+    floorWeight: 0.15,
+  };
+  const assets = [
+    { symbol: "AAA", weight: 1 },
+    { symbol: "BBB", weight: 1 },
+    { symbol: "CCC", weight: 1 },
+  ];
+  const map1 = { AAA: series("AAA", start, aCloses), BBB: series("BBB", start, bCloses), CCC: series("CCC", start, cCloses) };
+  const t1 = intelligentTargets(assets, map1, null, decision, [180, 101, 115], spec);
+  assert.notEqual(t1, "stay");
+  if (t1 === "stay") return;
+  const sum = t1.reduce((s, r) => s + r.weight, 0);
+  assert.ok(Math.abs(sum - 1) < 1e-9);
+  // Calm unspiked B should have highest weight; spiked A and hyper-volatile C trimmed; all >= 15% floor
+  assert.ok(t1[1].weight > t1[0].weight, `B (${t1[1].weight}) should beat spiked A (${t1[0].weight})`);
+  assert.ok(t1[1].weight > t1[2].weight, `B (${t1[1].weight}) should beat volatile C (${t1[2].weight})`);
+  assert.ok(t1.every((r) => r.weight >= 0.15 - 1e-9));
+
+  // Causality: radically changing future closes after decision must not alter targets
+  const aFutureAlt = [...aPast, 180, ...Array.from({ length: n - 71 }, () => 1)];
+  const map2 = { ...map1, AAA: series("AAA", start, aFutureAlt) };
+  const t2 = intelligentTargets(assets, map2, null, decision, [180, 101, 115], spec);
+  assert.notEqual(t2, "stay");
+  if (t2 === "stay") return;
+  for (let i = 0; i < 3; i++) {
+    assert.ok(Math.abs(t1[i].weight - t2[i].weight) < 1e-12);
+  }
+});
+
+test("spike-harvest keeps newly listed coin neutral before its volatility window fills", () => {
+  const start = Date.UTC(2024, 0, 1);
+  const old = series("OLD", start, Array.from({ length: 80 }, (_, i) => 100 + (i % 2 === 0 ? 2 : -2)));
+  const fresh = series("NEW", start + 75 * DAY, [10, 10, 10, 10, 10]);
+  const decision = start + 79 * DAY;
+  const targets = intelligentTargets(
+    [
+      { symbol: "OLD", weight: 1 },
+      { symbol: "NEW", weight: 1 },
+    ],
+    { OLD: old, NEW: fresh },
+    null,
+    decision,
+    [100, 10],
+    {
+      ...DEFAULTS,
+      regime: "spike-harvest",
+      trendDays: 60,
+      reversionStrength: 2.0,
+      volDays: 60,
+      volPower: 1.0,
+      floorWeight: 0.15,
+    },
+  );
+  assert.notEqual(targets, "stay");
+  if (targets === "stay") return;
+  assert.ok(Math.abs(targets[0].weight - 0.5) < 0.05, `expected near-neutral 50/50, got ${targets[0].weight}/${targets[1].weight}`);
+});
+
+test("cycle-harvest stays invested in BTC-led rallies regardless of rising dominance and shields in bears", () => {
+  const start = Date.UTC(2024, 0, 1);
+  const n = 220;
+  const btcUp = series("BTC", start, Array.from({ length: n }, (_, i) => 100 + i));
+  const totUp = series("TOTAL", start, Array.from({ length: n }, (_, i) => 1000 + i * 5));
+  const domRising = series("BTCD", start, Array.from({ length: n }, (_, i) => 40 + i * 0.2));
+  const a = series("AAA", start, Array.from({ length: n }, (_, i) => 50 + (i % 10)));
+  const b = series("BBB", start, Array.from({ length: n }, (_, i) => 50 - (i % 5) * 0.5));
+  const decision = start + (n - 1) * DAY;
+  const spec: IntelligentSpec = {
+    ...DEFAULTS,
+    regime: "cycle-harvest",
+    riskOff: "cash",
+    btcMaDays: 200,
+    totalMaDays: 50,
+    trendDays: 60,
+    reversionStrength: 2.0,
+    volDays: 60,
+    volPower: 1.0,
+    floorWeight: 0,
+  };
+  const assets = [
+    { symbol: "AAA", weight: 1 },
+    { symbol: "BBB", weight: 1 },
+  ];
+  const on = intelligentTargets(assets, { AAA: a, BBB: b, TOTAL: totUp, BTCD: domRising }, btcUp, decision, [55, 48], spec);
+  assert.notEqual(on, "stay");
+  if (on === "stay") return;
+  const sumOn = on.reduce((s, r) => s + r.weight, 0);
+  assert.ok(Math.abs(sumOn - 1) < 1e-9, "stays 100% invested even when BTCD rises");
+
+  // Bear shield: BTC below 200d -> 100% USDT when floorWeight is 0, or keeps floorWeight per coin when set
+  const btcDown = series("BTC", start, Array.from({ length: n }, (_, i) => 300 - i));
+  const offZero = intelligentTargets(assets, { AAA: a, BBB: b, TOTAL: totUp }, btcDown, decision, [55, 48], spec);
+  assert.notEqual(offZero, "stay");
+  if (offZero === "stay") return;
+  assert.equal(offZero[0].weight, 0);
+  assert.equal(offZero[1].weight, 0);
+
+  const offFloor = intelligentTargets(assets, { AAA: a, BBB: b, TOTAL: totUp }, btcDown, decision, [55, 48], { ...spec, floorWeight: 0.15 });
+  assert.notEqual(offFloor, "stay");
+  if (offFloor === "stay") return;
+  assert.ok(Math.abs(offFloor[0].weight - 0.15) < 1e-9);
+  assert.ok(Math.abs(offFloor[1].weight - 0.15) < 1e-9);
+});
