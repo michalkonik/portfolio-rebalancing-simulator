@@ -45,9 +45,17 @@ export interface IntelligentSpec {
    * mix returns to the typed weights. stay skips the check.
    * above-only holds a coin only while it is above its average.
    */
-  regime?: "down-mix" | "down-stay" | "alldown-mix" | "alldown-stay" | "btc-mix" | "btc-stay" | "above-only" | "cowen" | "cowen-band";
+  regime?: "down-mix" | "down-stay" | "alldown-mix" | "alldown-stay" | "btc-mix" | "btc-stay" | "above-only" | "cowen" | "cowen-band" | "spike-harvest" | "cycle-harvest";
   /** Average length for the regime switch. Omitted uses trendDays. */
   regimeDays?: number;
+  /** Contrarian spike-harvest tilt strength against relative log(price / SMA). 0 disables mean-reversion tilt. */
+  reversionStrength?: number;
+  /** Trailing daily return volatility window for inverse-volatility risk parity. 0 disables risk parity. */
+  volDays?: number;
+  /** Exponent on inverse volatility (1 = full inverse-vol, 0.5 = sqrt inverse-vol, 0 = off). */
+  volPower?: number;
+  /** Minimum max absolute weight drift before an intelligent check trades. 0 trades every check. */
+  minDrift?: number;
   /** Cowen gate: bitcoin must close above this average. 0 or omitted leaves it out. */
   btcMaDays?: number;
   /** Second, shorter bitcoin average. Both must pass. 0 or omitted leaves it out. */

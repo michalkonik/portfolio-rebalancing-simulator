@@ -222,7 +222,13 @@ input:focus, select:focus { outline: 2px solid rgba(0, 105, 217, 0.35); outline-
 .rule-copy p { margin: 8px 0 0; max-width: 85ch; color: var(--ink); font-size: 0.92rem; line-height: 1.45; }
 .check { display: flex; gap: 8px; align-items: center; margin: 8px 0; text-transform: none; letter-spacing: 0; color: var(--ink); font-size: 0.84rem; font-weight: 500; }
 .check input { width: auto; accent-color: var(--primary); }
-.actions { display: flex; gap: 8px; margin-top: 8px; }
+.actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.preset-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
+.preset-bar .btn { font-size: 0.76rem; padding: 5px 10px; }
+.plain-guards { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.plain-guards summary { cursor: pointer; font-weight: 600; font-size: 0.84rem; color: var(--primary-deep); margin-bottom: 8px; }
+.mini-btn { padding: 4px 8px; font-size: 0.75rem; border: 1px solid var(--line); background: var(--card); border-radius: 6px; font-weight: 600; color: var(--primary-deep); }
+.mini-btn:hover { background: #e8f2fc; border-color: var(--primary); }
 .books { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
 .book-save { display: flex; gap: 6px; }
 .book-save input { flex: 1; }

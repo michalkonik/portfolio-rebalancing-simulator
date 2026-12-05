@@ -50,6 +50,103 @@ function smaBefore(series: CandleSeries, dayIndex: number, days: number): number
   return sum / closes.length;
 }
 
+/** Sample standard deviation of daily log returns strictly before this UTC day. */
+function volBefore(series: CandleSeries, dayIndex: number, days: number): number | null {
+  if (days < 5) return null;
+  const idx = findAtOrBefore(series.t, dayIndex * DAY - 1);
+  const closes: number[] = [];
+  let lastDay = -1;
+  for (let i = idx; i >= 0 && closes.length < days + 1; i--) {
+    const day = Math.floor(series.t[i] / DAY);
+    if (day >= dayIndex || day === lastDay) continue;
+    const close = series.c[i];
+    if (!(close > 0)) continue;
+    closes.push(close);
+    lastDay = day;
+  }
+  if (closes.length < days + 1) return null;
+  // closes are reverse chronological; log(closes[i] / closes[i+1]) is the forward daily log return.
+  const rets: number[] = [];
+  for (let i = 0; i < days; i++) {
+    rets.push(Math.log(closes[i] / closes[i + 1]));
+  }
+  let mean = 0;
+  for (const r of rets) mean += r;
+  mean /= rets.length;
+  let sumSq = 0;
+  for (const r of rets) sumSq += (r - mean) * (r - mean);
+  return Math.sqrt(Math.max(sumSq / (rets.length - 1), 1e-10));
+}
+
+function cashTargets(assets: AssetSpec[], coins: number[], floor: number): WeightTarget[] {
+  const f = floor > 0 && coins.length > 0 ? Math.min(floor, 1 / coins.length) : 0;
+  const coinSet = new Set(coins);
+  return assets.map((asset, i) => ({
+    symbol: asset.symbol,
+    weight: coinSet.has(i) ? f : 0,
+    sellLocked: false,
+  }));
+}
+
+/**
+ * Contrarian spike-harvesting + inverse-volatility risk parity.
+ * Trims coins extended above their trailing SMA and downweights volatility spikes,
+ * rotating smoothly into lagging peers while respecting base weights and coin floor.
+ */
+function spikeHarvestTargets(
+  assets: AssetSpec[],
+  coins: number[],
+  series: Record<string, CandleSeries>,
+  dayIndex: number,
+  price: number[],
+  spec: IntelligentSpec,
+): WeightTarget[] {
+  const maDays = Math.round(spec.trendDays ?? 60);
+  const strength = Math.max(0, spec.reversionStrength ?? 2.0);
+  const volDays = Math.round(spec.volDays ?? 60);
+  const volPower = Math.max(0, spec.volPower ?? 1.0);
+  const floor = spec.floorWeight ?? 0;
+
+  const exts = new Map<number, number | null>();
+  const vols = new Map<number, number | null>();
+  let extSum = 0;
+  let extCount = 0;
+  let volSum = 0;
+  let volCount = 0;
+  for (const i of coins) {
+    const coin = series[assets[i].symbol];
+    const sma = coin && maDays >= 2 ? smaBefore(coin, dayIndex, maDays) : null;
+    if (sma != null && sma > 0 && price[i] > 0) {
+      const ext = Math.log(price[i] / sma);
+      exts.set(i, ext);
+      extSum += ext;
+      extCount += 1;
+    } else {
+      exts.set(i, null);
+    }
+    const vol = coin && volDays >= 5 && volPower > 0 ? volBefore(coin, dayIndex, volDays) : null;
+    if (vol != null && vol > 0) {
+      vols.set(i, vol);
+      volSum += vol;
+      volCount += 1;
+    } else {
+      vols.set(i, null);
+    }
+  }
+  const meanExt = extCount > 0 ? extSum / extCount : 0;
+  const meanVol = volCount > 0 ? volSum / volCount : 1;
+  const raw = assets.map(() => 0);
+  for (const i of coins) {
+    const base = assets[i].weight > 0 ? assets[i].weight : 1;
+    const ext = exts.get(i);
+    const vol = vols.get(i) ?? meanVol;
+    const mr = strength > 0 && ext != null ? Math.exp(-strength * (ext - meanExt)) : 1;
+    const rp = volPower > 0 ? 1 / (vol ** volPower) : 1;
+    raw[i] = base * mr * rp;
+  }
+  return allocate(assets, raw, floor);
+}
+
 function applyFloor(assets: AssetSpec[], raw: number[], floor: number): number[] {
   if (!(floor > 0)) return raw;
   const idxs: number[] = [];
@@ -70,7 +167,10 @@ function applyFloor(assets: AssetSpec[], raw: number[], floor: number): number[]
 }
 
 function allocate(assets: AssetSpec[], raw: number[], floor = 0): WeightTarget[] {
-  const floored = applyFloor(assets, raw, floor);
+  let rawSum = 0;
+  for (const weight of raw) rawSum += weight;
+  const norm = rawSum > 0 ? raw.map((weight) => weight / rawSum) : raw;
+  const floored = applyFloor(assets, norm, floor);
   let sum = 0;
   for (const weight of floored) sum += weight;
   const scale = sum > 0 ? 1 / sum : 0;
@@ -230,6 +330,32 @@ export function intelligentTargets(
   }
   const coins = tradable.filter((i) => assets[i].symbol !== "USDT");
   if (coins.length === 0) return "stay";
+  if (spec.regime === "spike-harvest") {
+    return spikeHarvestTargets(assets, coins, series, dayIndex, price, spec);
+  }
+  if (spec.regime === "cycle-harvest") {
+    const slow = Math.round(spec.btcMaDays ?? 0);
+    const totalDays = Math.round(spec.totalMaDays ?? 0);
+    const aboveThen = (seriesFor: CandleSeries | null | undefined, px: number | null, days: number): boolean | null => {
+      if (days < 2 || !seriesFor || px == null) return null;
+      const average = smaBefore(seriesFor, dayIndex, days);
+      if (average == null || !(px > 0)) return null;
+      return px > average;
+    };
+    let riskOn = true;
+    if (slow >= 2 && aboveThen(btc, closeAt(btc, t), slow) === false) riskOn = false;
+    if (totalDays >= 2 && aboveThen(series.TOTAL, closeAt(series.TOTAL, t), totalDays) === false) riskOn = false;
+    if (!riskOn) {
+      if (spec.riskOff === "stay") return "stay";
+      if (spec.riskOff === "mix") {
+        const raw = assets.map(() => 0);
+        for (const i of tradable) raw[i] = assets[i].weight;
+        return allocate(assets, raw, spec.floorWeight ?? 0);
+      }
+      return cashTargets(assets, coins, spec.floorWeight ?? 0);
+    }
+    return spikeHarvestTargets(assets, coins, series, dayIndex, price, spec);
+  }
   if (spec.regime === "cowen-band") {
     const band = cowenBand(assets, series, btc, t, price, spec);
     if (band !== "leader") return band;
@@ -328,10 +454,10 @@ export function intelligentTargets(
           if (hot) {
             // A selected coin is still trending, so the leader rule below keeps it.
           } else {
-            return assets.map((asset) => ({ symbol: asset.symbol, weight: 0, sellLocked: false }));
+            return cashTargets(assets, coins, spec.floorWeight ?? 0);
           }
         } else {
-          return assets.map((asset) => ({ symbol: asset.symbol, weight: 0, sellLocked: false }));
+          return cashTargets(assets, coins, spec.floorWeight ?? 0);
         }
       } else return "stay";
     } else if (spec.riskOn === "mix") return userMix();

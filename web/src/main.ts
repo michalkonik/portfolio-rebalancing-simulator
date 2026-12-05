@@ -1,6 +1,7 @@
 import { correlationMatrix } from "@engine/correlation.ts";
+import { screenCandidates, type CandidateRow, type ScreenerRule } from "@engine/screener.ts";
 import { guardsAreActive, simulate, simulateNaive } from "@engine/simulate.ts";
-import type { CandleSeries, Frequency, SimInput, SimSuccess } from "@engine/types.ts";
+import type { BlockedBuyPolicy, CandleSeries, Frequency, SimInput, SimSuccess } from "@engine/types.ts";
 import { applyTunables, defaultVariant, legacyVariant, tunableFields, variantById, variantsFor, type BookKind } from "@engine/variants.ts";
 import { renderLineChart, renderStack, type ChartLine, type ValueScale } from "./chart.ts";
 import { cls, day, num, parseDayEnd, parseDayStart, pct, qty, quote, usdt } from "./format.ts";
@@ -99,6 +100,11 @@ interface SavedBook {
   score?: "absolute" | "vsbtc";
   defense?: "stay" | "equal" | "btc";
   protect?: boolean;
+  bandPct?: string;
+  fractionPct?: string;
+  trendOn?: boolean;
+  trendSmaDays?: string;
+  blockedPolicy?: BlockedBuyPolicy;
 }
 
 const app = document.querySelector<HTMLElement>("#app");
@@ -112,21 +118,28 @@ let loadSaved: ((book: SavedBook) => void) | null = null;
 
 const ui = {
   sim: el("section", "sim"),
+  screen: el("section", "screen-tab"),
   corr: el("section", "corr"),
   data: el("section", "data"),
 };
+ui.screen.hidden = true;
 ui.corr.hidden = true;
 ui.data.hidden = true;
-app.append(ui.sim, ui.corr, ui.data);
+app.append(ui.sim, ui.screen, ui.corr, ui.data);
+
+function switchTab(tab: string): void {
+  document.querySelectorAll<HTMLButtonElement>(".tab").forEach((item) => item.classList.toggle("on", item.dataset.tab === tab));
+  ui.sim.hidden = tab !== "sim";
+  ui.screen.hidden = tab !== "screen";
+  ui.corr.hidden = tab !== "corr";
+  ui.data.hidden = tab !== "data";
+  if (tab === "sim") lastDraw?.();
+}
 
 document.querySelectorAll<HTMLButtonElement>(".tab").forEach((button) => {
   button.addEventListener("click", () => {
     const tab = button.dataset.tab;
-    document.querySelectorAll(".tab").forEach((item) => item.classList.toggle("on", item === button));
-    ui.sim.hidden = tab !== "sim";
-    ui.corr.hidden = tab !== "corr";
-    ui.data.hidden = tab !== "data";
-    if (tab === "sim") lastDraw?.();
+    if (tab) switchTab(tab);
   });
 });
 
@@ -143,6 +156,7 @@ async function boot(): Promise<void> {
     return;
   }
   renderSimulator();
+  renderScreener();
   renderData();
   renderCorrelationShell();
 }
@@ -291,6 +305,42 @@ function renderSimulator(): void {
     labeled("Fee, bps", fee, "Exchange fee in basis points. 10 bps is 0.10% of the coin value, charged on the way out and on the way in. USDT transfers are free. 100 bps = 1%."),
     labeled("Slippage, bps", slip, "Extra haircut, in basis points, for crossing the spread and moving the price. It is added to the fee. 5 bps is 0.05%."),
   );
+  const bandPct = input("number", "0");
+  bandPct.min = "0";
+  bandPct.max = "50";
+  bandPct.step = "1";
+  const fractionPct = input("number", "100");
+  fractionPct.min = "10";
+  fractionPct.max = "100";
+  fractionPct.step = "5";
+  const trendCheck = el("input") as HTMLInputElement;
+  trendCheck.type = "checkbox";
+  const trendToggle = el("label", "check");
+  trendToggle.append(trendCheck, document.createTextNode("Block buys below trailing SMA"));
+  const trendSmaDays = input("number", "50");
+  trendSmaDays.min = "2";
+  trendSmaDays.max = "400";
+  trendSmaDays.step = "1";
+  const blockedPolicy = el("select") as HTMLSelectElement;
+  for (const [val, txt] of [
+    ["keep_winners", "Leave cash in winners"],
+    ["park_usdt", "Park blocked buys in USDT"],
+  ] as const) {
+    const o = el("option");
+    o.value = val;
+    o.textContent = txt;
+    blockedPolicy.append(o);
+  }
+  const plainGuards = el("details", "plain-guards");
+  const plainSummary = el("summary", "", "Plain rebalance guards (when Intelligent rule is Off)");
+  const guardGrid = el("div", "knobs");
+  guardGrid.append(
+    labeled("Drift band, pp", bandPct, "Minimum weight drift in percentage points before trading. 0 trades on every scheduled check; 8 trades only when a coin drifts 8pp from target."),
+    labeled("Rebalance fraction, %", fractionPct, "Share of the gap to close. 100% snaps to target; 50% closes half the gap so winners are only partly trimmed."),
+    labeled("Trend SMA, days", trendSmaDays, "Trailing daily SMA used when the trend buy filter is enabled."),
+    labeled("When buy blocked", blockedPolicy, "What to do with proceeds when a lagging coin is below its trailing SMA."),
+  );
+  plainGuards.append(plainSummary, trendToggle, guardGrid);
   calendarCard.append(
     field("Starting capital", capital, "USDT you start with. Weights are applied to this amount on the first bar."),
     dates,
@@ -303,6 +353,7 @@ function renderSimulator(): void {
     monthField,
     daysField,
     costs,
+    plainGuards,
   );
 
   let pickedVariant: string | null = null;
@@ -497,6 +548,11 @@ function renderSimulator(): void {
       btcFastMaDays: knobInputs.get("btcFastMaDays")?.value,
       dominanceMaDays: knobInputs.get("dominanceMaDays")?.value,
       totalMaDays: knobInputs.get("totalMaDays")?.value,
+      bandPct: bandPct.value,
+      fractionPct: fractionPct.value,
+      trendOn: trendCheck.checked,
+      trendSmaDays: trendSmaDays.value,
+      blockedPolicy: blockedPolicy.value as BlockedBuyPolicy,
     };
     writeBooks([book, ...readBooks().filter((item) => item.name !== name)]);
     bookName.value = "";
@@ -515,6 +571,11 @@ function renderSimulator(): void {
     fee.value = book.fee;
     slip.value = book.slip;
     everyDays.value = String(book.everyDays ?? 14);
+    bandPct.value = book.bandPct ?? "0";
+    fractionPct.value = book.fractionPct ?? "100";
+    trendCheck.checked = book.trendOn === true;
+    trendSmaDays.value = book.trendSmaDays ?? "50";
+    blockedPolicy.value = book.blockedPolicy ?? "keep_winners";
     knobValues = { ...(book.knobs ?? {}) };
     if (book.momentumDays) knobValues.momentumDays = book.momentumDays;
     if (book.trendDays) knobValues.trendDays = book.trendDays;
@@ -612,7 +673,26 @@ function renderSimulator(): void {
   async function run(): Promise<void> {
     if (!manifest) return;
     results.replaceChildren(el("p", "muted", "Running…"));
-    const built = buildInput(capital, start, end, frequency, weekday, monthDay, everyDays, fee, slip, pickedVariant, readKnobs());
+    const built = buildInput(
+      capital,
+      start,
+      end,
+      frequency,
+      weekday,
+      monthDay,
+      everyDays,
+      fee,
+      slip,
+      pickedVariant,
+      readKnobs(),
+      {
+        band: Math.max(0, Number(bandPct.value) || 0) / 100,
+        fraction: Math.min(1, Math.max(0.05, (Number(fractionPct.value) || 100) / 100)),
+        trendEnabled: trendCheck.checked,
+        trendSmaDays: Math.max(2, Number(trendSmaDays.value) || 50),
+        blockedBuyPolicy: blockedPolicy.value as BlockedBuyPolicy,
+      },
+    );
     if (typeof built === "string") {
       results.replaceChildren(el("p", "neg", built));
       return;
@@ -630,7 +710,19 @@ function renderSimulator(): void {
         const ran = simulate({ ...input, frequency: value });
         return ran.ok ? { frequency: value, result: ran } : null;
       }).filter((row): row is { frequency: Frequency; result: SimSuccess } => row != null);
-      paintResults(results, result, naive && naive.ok ? naive : null, comparisons);
+      const kind = bookKind(built.symbols);
+      const ruleComparisons: Array<{ label: string; active: boolean; result: SimSuccess }> = [];
+      const holdRun = simulate({ ...input, frequency: "none", intelligent: undefined, band: 0, fraction: 1, trend: { enabled: false, smaDays: 50 } });
+      if (holdRun.ok) ruleComparisons.push({ label: "Buy & Hold", active: input.frequency === "none" && !input.intelligent, result: holdRun });
+      const plain14 = simulate({ ...input, frequency: "custom", everyDays: 14, intelligent: undefined, band: 0, fraction: 1, trend: { enabled: false, smaDays: 50 } });
+      if (plain14.ok) ruleComparisons.push({ label: "Plain rebalance (14d)", active: !input.intelligent && input.frequency !== "none", result: plain14 });
+      if (kind) {
+        for (const variant of variantsFor(kind)) {
+          const ran = simulate({ ...input, frequency: "custom", everyDays: 14, intelligent: variant.spec });
+          if (ran.ok) ruleComparisons.push({ label: variant.label, active: pickedVariant === variant.id, result: ran });
+        }
+      }
+      paintResults(results, result, naive && naive.ok ? naive : null, comparisons, ruleComparisons);
     } catch (error) {
       results.replaceChildren(el("p", "neg", message(error)));
     }
@@ -656,6 +748,7 @@ function buildInput(
   slip: HTMLInputElement,
   variantId: string | null,
   knobs?: Record<string, number>,
+  plain?: { band: number; fraction: number; trendEnabled: boolean; trendSmaDays: number; blockedBuyPolicy: BlockedBuyPolicy },
 ): { symbols: string[]; input: Omit<SimInput, "series" | "btc"> } | string {
   if (holdings.length < 1 || holdings.length > 10) return "Add between 1 and 10 coins, then run.";
   if (holdings.every((row) => row.symbol === "USDT")) return "USDT alone has no price history. Pair it with a coin.";
@@ -681,10 +774,10 @@ function buildInput(
       weekday: Number(weekday.value),
       monthDay: Number(monthDay.value),
       everyDays: Number(everyDays.value),
-      band: 0,
-      fraction: 1,
-      trend: { enabled: false, smaDays: 50 },
-      blockedBuyPolicy: "keep_winners",
+      band: plain?.band ?? 0,
+      fraction: plain?.fraction ?? 1,
+      trend: { enabled: plain?.trendEnabled ?? false, smaDays: plain?.trendSmaDays ?? 50 },
+      blockedBuyPolicy: plain?.blockedBuyPolicy ?? "keep_winners",
       intelligent: algoSpec(variantId, knobs),
     },
   };
@@ -712,6 +805,7 @@ function paintResults(
   result: SimSuccess,
   naive: SimSuccess | null,
   comparisons: Array<{ frequency: Frequency; result: SimSuccess }>,
+  ruleComparisons: Array<{ label: string; active: boolean; result: SimSuccess }> = [],
 ): void {
   host.replaceChildren();
   for (const warning of result.warnings) host.append(el("p", "warn", warning));
@@ -916,6 +1010,7 @@ function paintResults(
   paint();
 
   host.append(pathTable(result));
+  if (ruleComparisons.length > 0) host.append(ruleTable(ruleComparisons));
   host.append(frequencyTable(comparisons));
   host.append(holdingsTable(result));
   host.append(yearTable(result));
@@ -968,6 +1063,31 @@ function narrative(result: SimSuccess, naive: SimSuccess | null): HTMLElement {
   text.textContent = parts.join(" ");
   banner.append(title, text);
   return banner;
+}
+
+function ruleTable(rows: Array<{ label: string; active: boolean; result: SimSuccess }>): HTMLElement {
+  const card = el("div", "table-card");
+  card.append(el("h2", "", "Same book, all rules"));
+  card.append(el("p", "hint", "Every rule available for this mix, run on the exact same 4h candles, dates, and fee assumptions (14-day clock for intelligent rules)."));
+  const table = el("table");
+  table.append(row("th", ["Rule", "Final", "Vs hold", "CAGR", "Max DD", "Sharpe", "Fees", "Trades"]));
+  const sorted = rows.slice().sort((a, b) => b.result.summary.finalEquity - a.result.summary.finalEquity);
+  for (const item of sorted) {
+    const s = item.result.summary;
+    const tr = row("td", [
+      item.active ? `${item.label} ★` : item.label,
+      usdt(s.finalEquity),
+      usdt(s.finalEquity - s.holdFinal),
+      pct(s.cagr),
+      pct(s.maxDrawdown),
+      num(s.sharpe),
+      usdt(s.fees),
+      String(s.rebalances),
+    ]);
+    table.append(tr);
+  }
+  card.append(wrap(table));
+  return card;
 }
 
 function frequencyTable(rows: Array<{ frequency: Frequency; result: SimSuccess }>): HTMLElement {
@@ -1135,6 +1255,244 @@ function tradeTable(result: SimSuccess): HTMLElement {
   return card;
 }
 
+function renderScreener(): void {
+  if (!manifest) return;
+  const panel = el("div", "panel");
+  panel.append(el("h2", "", "3rd Coin Screener & Algorithm Comparison"));
+  panel.append(
+    el(
+      "p",
+      "hint",
+      "Test candidate coins alongside your core holdings on stored 4h candles. Measures pairwise correlation with your core coins, BTC up/down capture, theoretical Shannon rebalancing bonus, and exact 4h backtests across Hold, Plain 14d, Spike Harvester, Cycle-Aware Spike Harvester, and Legacy Dominance Cash.",
+    ),
+  );
+
+  const coreInput = input("text", "TAO, PENDLE");
+  coreInput.placeholder = "TAO, PENDLE";
+  const candInput = input("text", "NEAR, UNI, GRASS, SUI, WLD");
+  candInput.placeholder = "NEAR, UNI, GRASS, SUI, WLD";
+  const startIn = input("date", "2024-10-28");
+  const endIn = input("date", "2026-11-22");
+  const feeIn = input("number", "10");
+  const slipIn = input("number", "5");
+  const everyIn = input("number", "14");
+  everyIn.min = "1";
+  everyIn.max = "90";
+  const rankSelect = el("select") as HTMLSelectElement;
+  for (const [val, txt] of [
+    ["spike", "Spike Harvester (always invested)"],
+    ["cycle", "Cycle-Aware Spike Harvester (bear shield)"],
+    ["plain", "Plain 14d Rebalance"],
+    ["hold", "Buy & Hold"],
+    ["shannon", "Shannon Rebalancing Bonus (%/yr)"],
+  ] as const) {
+    const o = el("option");
+    o.value = val;
+    o.textContent = txt;
+    rankSelect.append(o);
+  }
+
+  const presetBar = el("div", "preset-bar");
+  for (const [label, sDate, eDate] of [
+    ["Bull Leg B (2024-10 → 2025-10)", "2024-10-28", "2025-10-06"],
+    ["Bull Mini-Leg (2025-04 → 2025-10)", "2025-04-08", "2025-10-06"],
+    ["2026 Rotation/Chop (2026-02 → 2026-11)", "2026-02-01", "2026-11-22"],
+    ["Full Common (2024-10 → 2026-11)", "2024-10-28", "2026-11-22"],
+    ["TAO Full 2.6y (2024-04 → 2026-11)", "2024-04-11", "2026-11-22"],
+  ] as const) {
+    const b = el("button", "btn ghost");
+    b.type = "button";
+    b.textContent = label;
+    b.addEventListener("click", () => {
+      startIn.value = sDate;
+      endIn.value = eDate;
+    });
+    presetBar.append(b);
+  }
+
+  const row1 = el("div", "field row");
+  row1.append(
+    labeled("Core coins (comma-separated)", coreInput, "Coins already in your altcoin portfolio (e.g., TAO, PENDLE). Equal weight is applied across the resulting basket."),
+    labeled("Candidate coins to compare", candInput, "Each candidate is paired with your core coins and scored independently."),
+  );
+  const row2 = el("div", "field row");
+  row2.append(
+    labeled("Start, UTC", startIn),
+    labeled("End, UTC", endIn),
+    labeled("Check every, days", everyIn),
+    labeled("Rank by", rankSelect),
+  );
+  const row3 = el("div", "field row");
+  row3.append(labeled("Fee, bps", feeIn), labeled("Slippage, bps", slipIn));
+
+  const runBtn = el("button", "btn primary");
+  runBtn.type = "button";
+  runBtn.textContent = "Compare candidates";
+  const out = el("div", "results");
+
+  const runScreen = async () => {
+    const core = coreInput.value.split(/[,\s]+/).map((s) => s.trim().toUpperCase()).filter(Boolean);
+    const cands = candInput.value.split(/[,\s]+/).map((s) => s.trim().toUpperCase()).filter(Boolean);
+    if (core.length < 1) {
+      out.replaceChildren(el("p", "neg", "Enter at least one core coin."));
+      return;
+    }
+    if (cands.length < 1) {
+      out.replaceChildren(el("p", "neg", "Enter at least one candidate coin."));
+      return;
+    }
+    out.replaceChildren(el("p", "muted", "Running 4h simulations across all candidates and algorithms…"));
+    try {
+      const allSyms = [...new Set([...core, ...cands])];
+      const { series, btc } = await loadBook(allSyms);
+      const every = Math.max(1, Math.round(Number(everyIn.value) || 14));
+      const rules: ScreenerRule[] = [
+        { id: "hold", label: "Hold", frequency: "none" },
+        { id: "plain", label: `Plain ${every}d`, frequency: "custom", everyDays: every },
+        { id: "spike", label: "Spike Harvester", frequency: "custom", everyDays: every, intelligent: variantById("alts-spike-harvest")!.spec },
+        { id: "cycle", label: "Cycle-Aware (200/50)", frequency: "custom", everyDays: every, intelligent: variantById("alts-cycle-harvest")!.spec },
+        { id: "legacy", label: "Legacy Cash (200/50/50)", frequency: "custom", everyDays: every, intelligent: variantById("alts-cash")!.spec },
+      ];
+      const rows = screenCandidates({
+        core,
+        candidates: cands,
+        startMs: parseDayStart(startIn.value),
+        endMs: parseDayEnd(endIn.value),
+        initialUsdt: 10_000,
+        feeBps: Number(feeIn.value) || 10,
+        slippageBps: Number(slipIn.value) || 5,
+        rules,
+        series,
+        btc,
+      });
+      paintScreenerResults(out, rows, rules, rankSelect.value, startIn.value, endIn.value, every, feeIn.value, slipIn.value);
+    } catch (error) {
+      out.replaceChildren(el("p", "neg", message(error)));
+    }
+  };
+  runBtn.addEventListener("click", () => void runScreen());
+
+  panel.append(presetBar, row1, row2, row3, runBtn, out);
+  ui.screen.replaceChildren(panel);
+}
+
+function paintScreenerResults(
+  host: HTMLElement,
+  rows: CandidateRow[],
+  rules: ScreenerRule[],
+  rankBy: string,
+  startStr: string,
+  endStr: string,
+  everyDays: number,
+  feeStr: string,
+  slipStr: string,
+): void {
+  host.replaceChildren();
+  if (rows.length === 0) {
+    host.append(el("p", "neg", "No valid candidates to compare."));
+    return;
+  }
+  const metricFor = (r: CandidateRow): number => {
+    if (rankBy === "shannon") return r.shannonBonus ?? -Infinity;
+    return r.byRule[rankBy]?.finalEquity ?? -Infinity;
+  };
+  const sorted = rows.slice().sort((a, b) => metricFor(b) - metricFor(a));
+
+  const mainCard = el("div", "table-card");
+  mainCard.append(el("h3", "", `Candidate ranking (10,000 USDT · ${startStr} to ${endStr})`));
+  const table = el("table");
+  table.append(
+    row("th", [
+      "Candidate",
+      "Core Corr",
+      "BTC Up/Dn",
+      "Ann Vol",
+      "Shannon Bonus",
+      "Hold",
+      `Plain ${everyDays}d`,
+      "Spike Harvester",
+      "Cycle-Aware",
+      "Legacy Cash",
+      "Action",
+    ]),
+  );
+
+  for (const r of sorted) {
+    const tr = el("tr");
+    const fmtEq = (id: string) => {
+      const m = r.byRule[id];
+      if (!m) return "—";
+      const alpha = id === "hold" ? "" : ` (${m.alphaVsHold >= 0 ? "+" : ""}${(m.alphaVsHold * 100).toFixed(0)}%)`;
+      return `${usdt(m.finalEquity)}${alpha}`;
+    };
+    const cells = [
+      `${r.symbol} (${r.observations}d)`,
+      r.avgCoreCorr == null ? "—" : r.avgCoreCorr.toFixed(2),
+      r.btcUpCapture == null || r.btcDownCapture == null ? "—" : `${r.btcUpCapture.toFixed(2)} / ${r.btcDownCapture.toFixed(2)}`,
+      r.annVol == null ? "—" : pct(r.annVol, 0),
+      r.shannonBonus == null ? "—" : `${(r.shannonBonus * 100).toFixed(1)}%/yr`,
+      fmtEq("hold"),
+      fmtEq("plain"),
+      fmtEq("spike"),
+      fmtEq("cycle"),
+      fmtEq("legacy"),
+    ];
+    for (const c of cells) tr.append(el("td", "", c));
+    const tdAct = el("td");
+    const loadBtn = el("button", "mini-btn");
+    loadBtn.type = "button";
+    loadBtn.textContent = "Load";
+    loadBtn.addEventListener("click", () => {
+      const chosenVariant = rankBy === "cycle" ? "alts-cycle-harvest" : rankBy === "plain" || rankBy === "hold" ? undefined : "alts-spike-harvest";
+      loadSaved?.({
+        id: "screener-temp",
+        name: r.basket.join(" / "),
+        holdings: r.basket.map((symbol) => ({ symbol, weight: (100 / r.basket.length).toFixed(2), sellLocked: false })),
+        frequency: rankBy === "hold" ? "none" : "custom",
+        weekday: 1,
+        monthDay: 1,
+        everyDays,
+        capital: "10000",
+        start: startStr,
+        end: endStr,
+        fee: feeStr,
+        slip: slipStr,
+        variant: chosenVariant,
+      });
+      switchTab("sim");
+    });
+    tdAct.append(loadBtn);
+    tr.append(tdAct);
+    table.append(tr);
+  }
+  mainCard.append(wrap(table));
+  host.append(mainCard);
+
+  // Algorithm summary across all screened candidates
+  const algoCard = el("div", "table-card");
+  algoCard.append(el("h3", "", "Algorithm average across all screened candidates"));
+  const algoTable = el("table");
+  algoTable.append(row("th", ["Algorithm", "Mean Final", "Mean Alpha vs Hold", "Mean Max DD", "Mean Sharpe", "Beat Hold"]));
+  for (const rule of rules) {
+    const scores = sorted.map((r) => r.byRule[rule.id]).filter((x): x is NonNullable<typeof x> => x != null);
+    if (scores.length === 0) continue;
+    const avg = (fn: (x: (typeof scores)[number]) => number) => scores.reduce((s, x) => s + fn(x), 0) / scores.length;
+    const beatH = scores.filter((x) => x.finalEquity > x.holdFinal + 0.01).length;
+    algoTable.append(
+      row("td", [
+        rule.label,
+        usdt(avg((x) => x.finalEquity)),
+        rule.id === "hold" ? "0.0%" : pct(avg((x) => x.alphaVsHold)),
+        pct(avg((x) => x.maxDrawdown)),
+        num(avg((x) => x.sharpe)),
+        rule.id === "hold" ? "—" : `${beatH} / ${scores.length}`,
+      ]),
+    );
+  }
+  algoCard.append(wrap(algoTable));
+  host.append(algoCard);
+}
+
 function renderCorrelationShell(): void {
   const panel = el("div", "panel");
   panel.append(el("h2", "", "Do these coins move together?"));
@@ -1244,7 +1602,7 @@ function renderData(): void {
   panel.append(el("h2", "", "Stored history"));
   panel.append(el("p", "hint", `${manifest.count} markets · ${manifest.interval} · ${manifest.source}. Generated ${manifest.generated_at}. Requested ${manifest.requested_start} to ${manifest.requested_end}.`));
   for (const note of manifest.notes ?? []) panel.append(el("p", "hint", note));
-  panel.append(el("p", "hint", "PEAQ and GRASS have no Binance USDT spot market, so they are not in this book. Toncoin is GRAM: Binance renamed the market, and older TONUSDT candles are prepended when the stitch script has been run."));
+  panel.append(el("p", "hint", "GRASS uses Bybit spot 4h candles (no Binance USDT spot market). PEAQ has no stored spot market. Toncoin is GRAM: Binance renamed the market, and older TONUSDT candles are prepended when the stitch script has been run."));
   panel.append(el("h3", "", "Refresh later"));
   panel.append(el("p", "hint", "From a checkout: python3 scripts/download_data.py --update && python3 scripts/stitch_gram.py && node --experimental-strip-types scripts/build_study.ts"));
   panel.append(el("p", "hint", "Or run the GitHub Action “Update market data”. It writes new candles onto main. Reload this page afterwards."));
